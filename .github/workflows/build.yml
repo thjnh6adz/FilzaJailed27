@@ -1,0 +1,134 @@
+name: Build & Inject FilzaApplySandboxExt
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+    inputs:
+      filza_ipa_url:
+        description: "Link tải trực tiếp Filza.ipa gốc (để trống nếu đã có sẵn file Filza.ipa trong repo)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build-and-inject:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies (ldid, xz)
+        run: |
+          brew install ldid xz
+
+      - name: Install Theos
+        run: |
+          export THEOS=$HOME/theos
+          git clone --recursive https://github.com/theos/theos.git $THEOS
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+
+      - name: Build tweak (FilzaApplySandboxExt.dylib)
+        run: |
+          export THEOS=$HOME/theos
+          export PATH=$THEOS/bin:$PATH
+          make FINALPACKAGE=1
+
+      - name: Prepare dylib
+        run: |
+          mkdir -p dist
+          if [ -f ".theos/obj/FilzaApplySandboxExt.dylib" ]; then
+            cp .theos/obj/FilzaApplySandboxExt.dylib dist/
+          elif [ -f ".theos/obj/debug/FilzaApplySandboxExt.dylib" ]; then
+            cp .theos/obj/debug/FilzaApplySandboxExt.dylib dist/
+          else
+            echo "Không tìm thấy FilzaApplySandboxExt.dylib!"
+            find .theos -maxdepth 4 -name "*.dylib"
+            exit 1
+          fi
+          ls -lh dist/FilzaApplySandboxExt.dylib
+          lipo -info dist/FilzaApplySandboxExt.dylib
+
+      - name: Build insert_dylib
+        run: |
+          git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
+          clang -O2 /tmp/insert_dylib/insert_dylib/main.c -o /usr/local/bin/insert_dylib
+          chmod +x /usr/local/bin/insert_dylib
+
+      - name: Obtain Filza.ipa
+        env:
+          IPA_URL: ${{ github.event.inputs.filza_ipa_url }}
+        run: |
+          if [ -n "$IPA_URL" ]; then
+            echo "Đang tải Filza.ipa từ URL..."
+            curl -L "$IPA_URL" -o /tmp/Filza.ipa
+          elif [ -f "Filza.ipa" ]; then
+            echo "Sử dụng Filza.ipa có sẵn trong repo..."
+            cp Filza.ipa /tmp/Filza.ipa
+          else
+            echo "CẢNH BÁO: Không tìm thấy Filza.ipa (cả trong repo lẫn URL đầu vào)."
+            echo "Workflow sẽ chỉ xuất ra file FilzaApplySandboxExt.dylib."
+            exit 0
+          fi
+
+      - name: Inject dylib into Filza.ipa
+        run: |
+          if [ ! -f "/tmp/Filza.ipa" ]; then
+            echo "Bỏ qua bước inject vì không có Filza.ipa."
+            exit 0
+          fi
+
+          rm -rf /tmp/ipa_work
+          mkdir -p /tmp/ipa_work
+          unzip -q /tmp/Filza.ipa -d /tmp/ipa_work
+
+          APP_DIR=$(find /tmp/ipa_work/Payload -maxdepth 1 -name "*.app" -type d | head -n 1)
+          if [ -z "$APP_DIR" ]; then
+            echo "Không tìm thấy thư mục .app trong Payload!"
+            exit 1
+          fi
+
+          # Đọc tên binary chính từ Info.plist
+          BIN_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_DIR/Info.plist")
+          APP_BIN="$APP_DIR/$BIN_NAME"
+          echo "App: $APP_DIR | Binary chính: $BIN_NAME"
+
+          # Chép dylib vào Frameworks (tạo thư mục nếu chưa có)
+          mkdir -p "$APP_DIR/Frameworks"
+          cp dist/FilzaApplySandboxExt.dylib "$APP_DIR/Frameworks/FilzaApplySandboxExt.dylib"
+
+          # Ký ad-hoc nhẹ bằng ldid để cấu trúc Mach-O sạch trước khi đóng gói
+          ldid -S "$APP_DIR/Frameworks/FilzaApplySandboxExt.dylib" || true
+
+          # Tiêm LC_LOAD_DYLIB vào binary chính bằng insert_dylib
+          insert_dylib --strip-codesig --inplace --all-yes \
+            "@executable_path/Frameworks/FilzaApplySandboxExt.dylib" "$APP_BIN"
+
+          # Xóa chữ ký cũ để Sideloadly / Feather / ESign ký lại mượt mà
+          rm -rf "$APP_DIR/_CodeSignature"
+
+          # Đóng gói lại thành Filza_Patched.ipa
+          cd /tmp/ipa_work
+          zip -qr "$GITHUB_WORKSPACE/dist/Filza_Patched.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+          ls -lh dist/Filza_Patched.ipa
+
+      - name: Upload FilzaApplySandboxExt.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FilzaApplySandboxExt-dylib
+          path: dist/FilzaApplySandboxExt.dylib
+          retention-days: 14
+
+      - name: Upload Filza_Patched.ipa artifact
+        if: hashFiles('dist/Filza_Patched.ipa') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: Filza_Patched-ipa
+          path: dist/Filza_Patched.ipa
+          retention-days: 14
